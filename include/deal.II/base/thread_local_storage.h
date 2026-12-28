@@ -18,8 +18,13 @@
 
 #include <deal.II/base/exceptions.h>
 
+#if DEAL_II_BOOST_VERSION_GTE(1, 83, 0)
+#  include <boost/unordered/concurrent_node_map.hpp>
+#else
+#  include <map>
+#endif
+
 #include <list>
-#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -256,7 +261,13 @@ namespace Threads
     /**
      * The data element we store.
      */
+#if DEAL_II_BOOST_VERSION_GTE(1, 87, 0)
+    boost::unordered::
+      concurrent_node_map<std::thread::id, T, std::hash<std::thread::id>>
+        data;
+#else
     std::map<std::thread::id, T> data;
+#endif
 
     /**
      * A mutex to guard insertion into the data object.
@@ -382,6 +393,35 @@ namespace Threads
   {
     const std::thread::id my_id = std::this_thread::get_id();
 
+#  if DEAL_II_BOOST_VERSION_GTE(1, 87, 0)
+    T   *entry              = nullptr;
+    auto save_pointer       = [&](auto &e) { entry = &e.second; };
+    auto assert_unreachable = [](auto &) { DEAL_II_ASSERT_UNREACHABLE(); };
+    if (data.visit(my_id, save_pointer))
+      {
+        Assert(entry != nullptr, ExcInternalError());
+        exists = true;
+        return *entry;
+      }
+
+    exists = false;
+    if constexpr (std::is_copy_constructible_v<
+                    typename internal::unpack_container<T>::type>)
+      {
+        if (exemplar)
+          data.try_emplace_and_visit(my_id,
+                                     *exemplar,
+                                     save_pointer,
+                                     assert_unreachable);
+        else
+          data.try_emplace_and_visit(my_id, save_pointer, assert_unreachable);
+      }
+    else
+      data.try_emplace_and_visit(my_id, save_pointer, assert_unreachable);
+
+    Assert(entry != nullptr, ExcInternalError());
+    return *entry;
+#  else
     // Note that std::map<..>::emplace guarantees that no iterators or
     // references to stored objects are invalidated. We thus only have to
     // ensure that we do not perform a lookup while writing, and that we
@@ -420,6 +460,7 @@ namespace Threads
           }
       return data[my_id];
     }
+#  endif
   }
 
 
@@ -427,6 +468,11 @@ namespace Threads
   std::optional<T>
   ThreadLocalStorage<T>::get_for_thread(const std::thread::id &id) const
   {
+#  if DEAL_II_BOOST_VERSION_GTE(1, 87, 0)
+    std::optional<T> result;
+    data.cvisit(id, [&](const auto &e) { result.emplace(e.second); });
+    return result;
+#  else
     // Take a shared ("reader") lock for lookup:
     std::shared_lock<decltype(insertion_mutex)> lock(insertion_mutex);
 
@@ -437,6 +483,7 @@ namespace Threads
       return it->second;
     else
       return {};
+#  endif
   }
 
 
